@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# hubsilencer — Remove bicycle freehub buzz from ride video or audio files
+# Preserves low-end wind/trail feel and transient tire/gravel crunches.
+# Video stream is copied losslessly (-c:v copy) when writing video outputs.
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+CORE=""
+for candidate in \
+    "$SCRIPT_DIR/hubsilencer_core" \
+    "$SCRIPT_DIR/../libexec/hubsilencer/hubsilencer_core"; do
+    if [[ -x "$candidate" ]]; then
+        CORE="$candidate"
+        break
+    fi
+done
+
+usage() {
+    cat <<'EOF'
+Usage: hubsilencer <input> [OPTIONS]
+
+Removes continuous bicycle freehub buzz from cycling video or audio files
+while preserving tire/dirt crunches and low-frequency audio.
+
+By default, writes <input>_silenced.<ext> matching the input format.
+If --out and/or --removed-out are given, writes only the specified output(s).
+Each output's format (video vs. audio-only) is chosen from its file extension.
+
+Options:
+  -o, --out PATH         Write silenced output to PATH
+  --removed-out PATH     Write removed hub audio/video to PATH
+  -r, --removed-also     Also write removed track to <input>_removed.<ext> (one pass)
+  -p, --preset NAME      Preset: crisp (default), strong, or gentle
+  -b, --bitrate RATE     Audio bitrate for AAC/MP3/video outputs (default: 256k)
+  --audio-only           Default outputs use .wav instead of matching video container
+  -y, --overwrite        Overwrite existing output file(s)
+  -h, --help             Show this help
+
+Examples:
+  hubsilencer ride.mp4                                       # writes ride_silenced.mp4
+  hubsilencer ride.mp4 -r                                    # writes ride_silenced.mp4 and ride_removed.mp4
+  hubsilencer ride.mp4 --out clean.mp4                       # writes clean.mp4
+  hubsilencer ride.mp4 --out clean.mp4 --removed-out hub.wav # writes both in one pass (video + WAV)
+  hubsilencer ride.mp4 --removed-out hub.wav                 # writes only hub.wav
+  hubsilencer ride.mp4 -p strong --out clean.mp4
+  hubsilencer ride.mp4 --audio-only                          # writes ride_silenced.wav
+EOF
+}
+
+PRESET="crisp"
+SILENCED_OUT=""
+REMOVED_OUT=""
+REMOVED_ALSO=0
+BITRATE="256k"
+AUDIO_ONLY=0
+OVERWRITE=0
+POSITIONAL=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -o|--out) SILENCED_OUT="${2:?missing path for $1}"; shift 2 ;;
+        --removed-out) REMOVED_OUT="${2:?missing path for $1}"; shift 2 ;;
+        -r|--removed-also) REMOVED_ALSO=1; shift ;;
+        -p|--preset) PRESET="${2:?missing preset}"; shift 2 ;;
+        -b|--bitrate) BITRATE="${2:?missing bitrate}"; shift 2 ;;
+        --audio-only) AUDIO_ONLY=1; shift ;;
+        -y|--overwrite) OVERWRITE=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; POSITIONAL+=("$@"); break ;;
+        -*) echo "hubsilencer: unknown option: $1" >&2; usage >&2; exit 2 ;;
+        *) POSITIONAL+=("$1"); shift ;;
+    esac
+done
+
+if [[ ${#POSITIONAL[@]} -ne 1 ]]; then
+    echo "hubsilencer: expected exactly one <input> file (use --out PATH for output)" >&2
+    usage >&2
+    exit 2
+fi
+
+INPUT="${POSITIONAL[0]}"
+if [[ ! -f "$INPUT" ]]; then
+    echo "hubsilencer: input not found: $INPUT" >&2
+    exit 1
+fi
+
+if [[ "$REMOVED_ALSO" -eq 1 && -n "$REMOVED_OUT" ]]; then
+    echo "hubsilencer: cannot combine -r/--removed-also with --removed-out (pass --out PATH --removed-out PATH for both)" >&2
+    exit 2
+fi
+
+# Verify required external tools up front
+for cmd in ffmpeg ffprobe; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "hubsilencer: required tool '$cmd' not found in PATH (please install ffmpeg)" >&2
+        exit 1
+    fi
+done
+
+if [[ -z "$CORE" ]]; then
+    if [[ -f "$SCRIPT_DIR/hubsilencer_core.c" ]]; then
+        if ! command -v gcc >/dev/null 2>&1; then
+            echo "hubsilencer: hubsilencer_core is not built and 'gcc' was not found in PATH" >&2
+            exit 1
+        fi
+        CORE="$SCRIPT_DIR/hubsilencer_core"
+        echo "hubsilencer: compiling hubsilencer_core..." >&2
+        gcc -O3 -o "$CORE" "$SCRIPT_DIR/hubsilencer_core.c" -lm
+    else
+        echo "hubsilencer: missing hubsilencer_core binary (looked in $SCRIPT_DIR and $SCRIPT_DIR/../libexec/hubsilencer; run 'make install')" >&2
+        exit 1
+    fi
+fi
+
+# Preset parameters: FMIN ALPHA FLOOR_MID FLOOR_HI PCT BB_THRESH BB_BOOST
+case "$PRESET" in
+    gentle) PARAMS=(1650 1.60 -11 -16 0.45 1.55 0.80) ;;
+    crisp)  PARAMS=(1550 1.75 -15 -20 0.48 1.65 0.75) ;;
+    strong) PARAMS=(1450 1.90 -18 -24 0.52 1.80 0.75) ;;
+    *) echo "hubsilencer: unknown preset '$PRESET' (use gentle, crisp, or strong)" >&2; exit 2 ;;
+esac
+
+# Probe input streams
+HAS_VIDEO=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 "$INPUT" | head -n1 || true)
+AUDIO_INFO=$(ffprobe -v error -select_streams a:0 -show_entries stream=channels,sample_rate -of csv=p=0 "$INPUT" | head -n1 || true)
+if [[ -z "$AUDIO_INFO" ]]; then
+    echo "hubsilencer: no audio stream found in $INPUT" >&2
+    exit 1
+fi
+IFS=, read -r SR CH <<< "$(ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate,channels -of csv=p=0 "$INPUT" | head -n1)"
+SR="${SR:-48000}"
+CH="${CH:-2}"
+
+# Resolve output filename(s)
+BASE="${INPUT%.*}"
+EXT="${INPUT##*.}"
+DEFAULT_EXT="$EXT"
+[[ "$AUDIO_ONLY" -eq 1 ]] && DEFAULT_EXT="wav"
+
+if [[ -z "$SILENCED_OUT" && -z "$REMOVED_OUT" ]]; then
+    SILENCED_OUT="${BASE}_silenced.${DEFAULT_EXT}"
+fi
+if [[ "$REMOVED_ALSO" -eq 1 ]]; then
+    REMOVED_OUT="${BASE}_removed.${DEFAULT_EXT}"
+fi
+
+if [[ -n "$SILENCED_OUT" && -n "$REMOVED_OUT" ]]; then
+    MODE="both"
+elif [[ -n "$REMOVED_OUT" ]]; then
+    MODE="removed-only"
+else
+    MODE="silenced"
+fi
+
+for outpath in "$SILENCED_OUT" "$REMOVED_OUT"; do
+    [[ -z "$outpath" ]] && continue
+    if [[ -e "$outpath" && "$OVERWRITE" -ne 1 ]]; then
+        echo "hubsilencer: output exists: $outpath (pass -y to overwrite)" >&2
+        exit 1
+    fi
+done
+
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
+
+write_output() {
+    local wav_in="$1"
+    local dest="$2"
+    local ext="${dest##*.}"
+    local ext_lc="${ext,,}"
+
+    if [[ "$AUDIO_ONLY" -eq 1 || -z "$HAS_VIDEO" || "$ext_lc" == "wav" || "$ext_lc" == "flac" || "$ext_lc" == "mp3" || "$ext_lc" == "m4a" || "$ext_lc" == "aac" ]]; then
+        case "$ext_lc" in
+            wav)  mv "$wav_in" "$dest" ;;
+            flac) ffmpeg -hide_banner -loglevel error -y -i "$wav_in" -c:a flac "$dest" ;;
+            mp3)  ffmpeg -hide_banner -loglevel error -y -i "$wav_in" -c:a libmp3lame -b:a "$BITRATE" "$dest" ;;
+            *)    ffmpeg -hide_banner -loglevel error -y -i "$wav_in" -c:a aac -b:a "$BITRATE" "$dest" ;;
+        esac
+    else
+        # Remux video losslessly (-c:v copy), preserve metadata & rotation, replace audio
+        ffmpeg -hide_banner -loglevel error -y \
+            -i "$INPUT" -i "$wav_in" \
+            -map 0:v:0 -map 1:a:0 \
+            -map_metadata 0 \
+            -c:v copy \
+            -c:a aac -b:a "$BITRATE" \
+            -movflags +faststart \
+            "$dest"
+    fi
+    echo "hubsilencer: wrote $dest" >&2
+}
+
+echo "hubsilencer: input=$INPUT (${CH}ch ${SR}Hz) preset=$PRESET mode=$MODE" >&2
+
+if [[ "$MODE" == "removed-only" ]]; then
+    ffmpeg -hide_banner -loglevel error -i "$INPUT" -vn -f f32le -ac "$CH" -ar "$SR" - \
+        | "$CORE" "$CH" "$SR" "${PARAMS[@]}" 1 \
+        | ffmpeg -hide_banner -loglevel error -y -f f32le -ar "$SR" -ac "$CH" -i - -c:a pcm_s16le "$TMPDIR/removed.wav"
+    write_output "$TMPDIR/removed.wav" "$REMOVED_OUT"
+elif [[ "$MODE" == "both" ]]; then
+    # Single DSP pass: core emits silenced PCM on stdout and exact (in - out) removed PCM to removed.f32
+    ffmpeg -hide_banner -loglevel error -i "$INPUT" -vn -f f32le -ac "$CH" -ar "$SR" - \
+        | "$CORE" "$CH" "$SR" "${PARAMS[@]}" 0 "$TMPDIR/removed.f32" \
+        | ffmpeg -hide_banner -loglevel error -y -f f32le -ar "$SR" -ac "$CH" -i - -c:a pcm_s16le "$TMPDIR/silenced.wav"
+    ffmpeg -hide_banner -loglevel error -y -f f32le -ar "$SR" -ac "$CH" -i "$TMPDIR/removed.f32" -c:a pcm_s16le "$TMPDIR/removed.wav"
+    write_output "$TMPDIR/silenced.wav" "$SILENCED_OUT"
+    write_output "$TMPDIR/removed.wav" "$REMOVED_OUT"
+else
+    ffmpeg -hide_banner -loglevel error -i "$INPUT" -vn -f f32le -ac "$CH" -ar "$SR" - \
+        | "$CORE" "$CH" "$SR" "${PARAMS[@]}" 0 \
+        | ffmpeg -hide_banner -loglevel error -y -f f32le -ar "$SR" -ac "$CH" -i - -c:a pcm_s16le "$TMPDIR/silenced.wav"
+    write_output "$TMPDIR/silenced.wav" "$SILENCED_OUT"
+fi
