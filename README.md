@@ -51,3 +51,7 @@ hubsilencer ride.mp4 -p strong --out clean.mp4
 # Default output as audio-only WAV (writes ride_silenced.wav)
 hubsilencer ride.mp4 --audio-only
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
