@@ -6,9 +6,9 @@ Removes continuous bicycle freehub buzz from mountain bike / cycling action-came
 
 On the trail, freehub buzz overlaps heavily with tire/dirt sounds in frequency (~1.5–16 kHz), so static EQ cuts dull the dirt along with the hub. Instead, HubSilencer separates them by **time-domain stationarity** in wide perceptual bands:
 
-- **Below ~1.55 kHz:** untouched (`0.0 dB`), preserving wind/trail feel and voice fundamentals.
-- **16 overlapping ~1/3-octave bands (above ~1.55 kHz):** tracks a local sliding stationary floor per band and suppresses stationary hub buzz while letting broadband tire/gravel transients pass with fast attack and smooth release. Using wide perceptual bands rather than narrow FFT bins avoids narrowband "musical noise" (watery burbling).
-- **Dynamic-spread pedaling release:** while pedaling (hub silent), the 2.2–11 kHz loudness spread widens and the suppressor backs off automatically so continuous trail air stays bright.
+- **Below ~1.1 kHz:** untouched (`0.0 dB` below `850 Hz`), preserving wind/trail feel and voice fundamentals.
+- **10 overlapping ~1/2-octave bands (above ~1.1 kHz):** tracks a short centered stationary floor (`0.22 s`) per band and suppresses stationary hub buzz (including backpedaling swells and start/stop bursts) while letting broadband tire/gravel transients pass cleanly with zero narrowband "musical noise" (watery burbling).
+- **Local roughness pedaling release:** measures 20 ms envelope roughness in `2.2–11 kHz` so the suppressor backs off automatically while pedaling (hub silent) without being fooled by start/stop step edges or backpedal cadence swells.
 - **Zero-latency, bounded RAM, lossless video copy:** processes linked-stereo audio in overlapping 20 s chunks and remuxes video outputs with `-c:v copy` (preserving rotation and metadata).
 
 ## Requirements

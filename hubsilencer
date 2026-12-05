@@ -113,11 +113,11 @@ if [[ -z "$CORE" ]]; then
     fi
 fi
 
-# Preset parameters: FMIN ALPHA FLOOR_MID FLOOR_HI PCT BB_THRESH BB_BOOST
+# Preset parameters: FMIN ALPHA FLOOR_LO FLOOR_MID FLOOR_HI PCT WIN_SEC BB_THRESH ROUGH_LO ROUGH_HI
 case "$PRESET" in
-    gentle) PARAMS=(1650 1.60 -11 -16 0.45 1.55 0.80) ;;
-    crisp)  PARAMS=(1550 1.75 -15 -20 0.48 1.65 0.75) ;;
-    strong) PARAMS=(1450 1.90 -18 -24 0.52 1.80 0.75) ;;
+    gentle) PARAMS=(1300 2.00  -8 -14 -20 0.46 0.22 1.60 1.35 2.05) ;;
+    crisp)  PARAMS=(1100 2.20 -10 -18 -25 0.50 0.22 1.70 1.40 2.15) ;;
+    strong) PARAMS=(950  2.35 -13 -22 -30 0.54 0.22 1.85 1.50 2.30) ;;
     *) echo "hubsilencer: unknown preset '$PRESET' (use gentle, crisp, or strong)" >&2; exit 2 ;;
 esac
 

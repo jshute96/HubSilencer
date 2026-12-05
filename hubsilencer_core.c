@@ -1,10 +1,18 @@
 // hubsilencer_core.c — Multiband zero-musical-noise freehub buzz suppressor for cycling audio
 // Reads interleaved float32 PCM on stdin, writes cleaned float32 PCM on stdout.
 // Zero latency, bounded RAM via overlapping 20s chunks, linked-stereo coherent gain.
-// Uses 16 overlapping ~1/3-octave perceptual bands above fmin so the gain curve is
-// smooth across frequency — eliminating narrow-bin "musical noise" (watery burbling).
 //
-// Usage: hubsilencer_core CHANNELS SAMPLERATE FMIN ALPHA FLOOR_MID FLOOR_HI PCT BB_THRESH BB_BOOST RESID [REMOVED_PCM_PATH]
+// Key DSP properties (v6):
+//  - 10 overlapping wide (~1/2-octave) raised-cosine bands above fmin + broadband-gated
+//    per-band opening -> eliminates narrowband "musical noise" and steady-spin comb flutter.
+//  - Short centered stationary-floor window (~0.22s) -> tracks backpedaling volume swells
+//    and abrupt start/stop coasting bursts while letting 10-40ms gravel transients pop through.
+//  - Local 20ms envelope roughness (median |dB[f] - dB[f-4]| over 0.28s) for pedaling release ->
+//    invariant to start/stop step transitions and slow backpedaling swells.
+//  - Smooth 3-tier frequency floor (floor_lo -> floor_mid -> floor_hi) with exact 0.0 dB
+//    passthrough below fmin - 250 Hz (preserving wind/trail feel and voice fundamentals).
+//
+// Usage: hubsilencer_core CH SR FMIN ALPHA FLOOR_LO FLOOR_MID FLOOR_HI PCT WIN_SEC BB_THRESH ROUGH_LO ROUGH_HI RESID [REMOVED_PCM_PATH]
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,7 +23,7 @@
 
 #define N 1024
 #define HOP 256
-#define NBANDS 16
+#define NBANDS 10
 #define CHUNK_CORE_SEC 20
 #define CHUNK_PAD_SEC 1
 
@@ -55,11 +63,14 @@ typedef struct {
     int sr;
     double fmin;
     double alpha;
+    double floor_lo;
     double floor_mid;
     double floor_hi;
     double pct;
+    double win_sec;
     double bb_thresh;
-    double bb_boost;
+    double rough_lo;
+    double rough_hi;
     int resid_mode;
 } Params;
 
@@ -90,7 +101,7 @@ static void process_buffer(const float *in, float *out, size_t nframes, const Pa
         Xch[c] = malloc((size_t)F * K * sizeof(double complex));
     }
 
-    // Forward STFT + combined stereo power P[f, k]
+    // Forward STFT + linked-stereo combined power P[f, k]
     double *P = calloc((size_t)F * K, sizeof(double));
     double complex a[N];
     for (int c = 0; c < ch; c++) {
@@ -106,7 +117,7 @@ static void process_buffer(const float *in, float *out, size_t nframes, const Pa
         }
     }
 
-    // Build 16 overlapping log-spaced (~1/3-octave) raised-cosine bands from 0.75*fmin to 0.45*sr
+    // Build 10 overlapping log-spaced (~1/2-octave) raised-cosine bands from 0.75*fmin to 0.45*sr
     double f_lo_band = p->fmin * 0.75;
     double f_hi_band = sr * 0.45;
     if (f_lo_band < 200.0) f_lo_band = 200.0;
@@ -133,7 +144,7 @@ static void process_buffer(const float *in, float *out, size_t nframes, const Pa
         }
     }
 
-    // Per-band power E[f, b] with light temporal smoothing [0.15, 0.70, 0.15]
+    // Per-band power E[f, b] with light temporal smoothing [0.20, 0.60, 0.20]
     double *Eraw = calloc((size_t)F * NBANDS, sizeof(double));
     for (int f = 0; f < F; f++) {
         for (int b = 0; b < NBANDS; b++) {
@@ -150,7 +161,7 @@ static void process_buffer(const float *in, float *out, size_t nframes, const Pa
             double s = 0.0, ws = 0.0;
             for (int df = -1; df <= 1; df++) {
                 int g = f + df; if (g < 0 || g >= F) continue;
-                double wt = (df == 0) ? 0.70 : 0.15;
+                double wt = (df == 0) ? 0.60 : 0.20;
                 s += wt * Eraw[(size_t)g * NBANDS + b];
                 ws += wt;
             }
@@ -158,43 +169,56 @@ static void process_buffer(const float *in, float *out, size_t nframes, const Pa
         }
     }
 
-    // Broadband 2.2-11 kHz energy for spread-based pedaling release + global transient opener
+    // Broadband 2.2-11 kHz energy for transient opener & local 20ms roughness pedaling release
     int k_bb0 = (int)(2200.0 / bw);
     int k_bb1 = (int)(11000.0 / bw);
     if (k_bb0 < 1) k_bb0 = 1;
     if (k_bb1 >= K) k_bb1 = K - 1;
     double *Ebb = malloc((size_t)F * sizeof(double));
-    double *Ebb_db = malloc((size_t)F * sizeof(double));
+    double *Ebb_10ms = malloc((size_t)F * sizeof(double));
     for (int f = 0; f < F; f++) {
         double e = 0.0;
         for (int k = k_bb0; k <= k_bb1; k++) e += P[(size_t)f * K + k];
         Ebb[f] = e;
-        Ebb_db[f] = 10.0 * log10(e + 1e-30);
+    }
+    for (int f = 0; f < F; f++) {
+        double e = Ebb[f];
+        if (f + 1 < F) e = 0.5 * (e + Ebb[f + 1]);
+        Ebb_10ms[f] = 10.0 * log10(e + 1e-30);
     }
 
-    int halfW = (int)(0.5 * 0.60 * sr / HOP);
-    if (halfW < 5) halfW = 5;
-    double *buf = malloc((size_t)(2 * halfW + 1) * sizeof(double));
+    int lag20 = (int)lround(0.020 * sr / HOP);
+    if (lag20 < 2) lag20 = 2;
+    double *d20 = calloc((size_t)F, sizeof(double));
+    for (int f = lag20; f < F; f++) {
+        d20[f] = fabs(Ebb_10ms[f] - Ebb_10ms[f - lag20]);
+    }
 
-    double *Ebb_floor = malloc((size_t)F * sizeof(double));
+    // Local 20ms roughness over 0.28s window -> invariant to start/stop edges & backpedal swells
+    int halfR = (int)(0.5 * 0.28 * sr / HOP);
+    if (halfR < 5) halfR = 5;
+    int halfW = (int)(0.5 * p->win_sec * sr / HOP);
+    if (halfW < 4) halfW = 4;
+    int maxBuf = 2 * (halfR > halfW ? halfR : halfW) + 1;
+    double *buf = malloc((size_t)maxBuf * sizeof(double));
+
     double *w_hub_raw = malloc((size_t)F * sizeof(double));
+    double rough_span = p->rough_hi - p->rough_lo;
+    if (rough_span < 0.05) rough_span = 0.05;
     for (int f = 0; f < F; f++) {
-        int f0 = f - halfW; if (f0 < 0) f0 = 0;
-        int f1 = f + halfW; if (f1 >= F) f1 = F - 1;
+        int f0 = f - halfR; if (f0 < lag20) f0 = lag20;
+        int f1 = f + halfR; if (f1 >= F) f1 = F - 1;
         int m = 0;
-        for (int g = f0; g <= f1; g++) buf[m++] = Ebb_db[g];
+        for (int g = f0; g <= f1; g++) buf[m++] = d20[g];
+        if (m == 0) { w_hub_raw[f] = 1.0; continue; }
         qsort(buf, (size_t)m, sizeof(double), cmpd);
-        double p15 = buf[(int)(0.15 * (m - 1))];
-        double p50 = buf[(int)(0.50 * (m - 1))];
-        double p85 = buf[(int)(0.85 * (m - 1))];
-        Ebb_floor[f] = pow(10.0, p50 / 10.0);
-        double spread = p85 - p15;
-        double t = clamp01((spread - 5.0) / 2.5);
-        w_hub_raw[f] = 1.0 - 0.90 * t;
+        double med_r = buf[m / 2];
+        double t = clamp01((med_r - p->rough_lo) / rough_span);
+        w_hub_raw[f] = 1.0 - 0.92 * t;
     }
 
     double *w_hub = malloc((size_t)F * sizeof(double));
-    int smW = (int)(0.09 * sr / HOP);
+    int smW = (int)(0.06 * sr / HOP);
     for (int f = 0; f < F; f++) {
         double s = 0.0; int cnt = 0;
         for (int g = f - smW; g <= f + smW; g++) {
@@ -203,7 +227,18 @@ static void process_buffer(const float *in, float *out, size_t nframes, const Pa
         w_hub[f] = s / cnt;
     }
 
-    // Per-band sliding percentile stationary floor (16 bands -> ultra fast & rock-steady!)
+    // Short-window broadband stationary floor
+    double *Ebb_floor = malloc((size_t)F * sizeof(double));
+    for (int f = 0; f < F; f++) {
+        int f0 = f - halfW; if (f0 < 0) f0 = 0;
+        int f1 = f + halfW; if (f1 >= F) f1 = F - 1;
+        int m = 0;
+        for (int g = f0; g <= f1; g++) buf[m++] = Ebb[g];
+        qsort(buf, (size_t)m, sizeof(double), cmpd);
+        Ebb_floor[f] = buf[(int)(p->pct * (m - 1))];
+    }
+
+    // Short-window per-band stationary floor Ehat[f, b]
     double *Ehat = calloc((size_t)F * NBANDS, sizeof(double));
     for (int b = 0; b < NBANDS; b++) {
         for (int f = 0; f < F; f++) {
@@ -217,24 +252,36 @@ static void process_buffer(const float *in, float *out, size_t nframes, const Pa
     }
     free(buf);
 
-    // Smooth per-band transient gain
+    // Compute smooth per-band transient gain with broadband anti-flutter gating
     double *Gb = malloc((size_t)F * NBANDS * sizeof(double));
     for (int f = 0; f < F; f++) {
         double bb_post = Ebb[f] / (Ebb_floor[f] + 1e-30);
         double bb_exc = bb_post - p->bb_thresh;
         double g_bb = (bb_exc > 0.0) ? (bb_exc / (bb_exc + 0.50)) : 0.0;
+        double bb_act = clamp01((bb_post - 1.25) / 0.55);
         double wh = w_hub[f];
 
         for (int b = 0; b < NBANDS; b++) {
-            double f_hi_blend = clamp01((fc[b] - 2400.0) / 3000.0);
-            double fl_db = p->floor_mid * (1.0 - f_hi_blend) + p->floor_hi * f_hi_blend;
+            double fl_db;
+            if (fc[b] < 2400.0) {
+                double span = 2400.0 - p->fmin;
+                double u = (span > 50.0) ? clamp01((fc[b] - p->fmin) / span) : 1.0;
+                fl_db = p->floor_lo * (1.0 - u) + p->floor_mid * u;
+            } else {
+                double u = clamp01((fc[b] - 2400.0) / 3100.0);
+                fl_db = p->floor_mid * (1.0 - u) + p->floor_hi * u;
+            }
             double gmin = pow(10.0, (fl_db * wh) / 20.0);
 
             double post = E[(size_t)f * NBANDS + b] / (Ehat[(size_t)f * NBANDS + b] + 1e-30);
             double num = post - p->alpha;
-            double g_band = (num > 0.0) ? (num / (num + 0.45)) : 0.0;
+            double g_band = (num > 0.0) ? (num / (num + 0.50)) : 0.0;
 
-            double g_trans = g_band + p->bb_boost * g_bb * (1.0 - g_band);
+            // Suppress single-band comb-sweep flutter when broadband HF energy is steady
+            double g_band_gated = g_band * (0.20 + 0.80 * bb_act);
+            if (post > p->alpha * 2.2) g_band_gated = g_band;
+
+            double g_trans = g_band_gated + 0.85 * g_bb * (1.0 - g_band_gated);
             Gb[(size_t)f * NBANDS + b] = gmin + (1.0 - gmin) * g_trans;
         }
     }
@@ -259,13 +306,13 @@ static void process_buffer(const float *in, float *out, size_t nframes, const Pa
         }
     }
 
-    // Precompute frequency crossover ramp wf[k]
+    // Frequency crossover ramp wf[k] (strictly 1.0 below fmin - 250 Hz)
     double wf_k[N / 2 + 1];
     for (int k = 0; k < K; k++) {
         wf_k[k] = clamp01((k * bw - (p->fmin - 250.0)) / 500.0);
     }
 
-    // Reconstruct smooth per-bin gain from 16 wide bands & inverse STFT per channel
+    // Reconstruct smooth per-bin gain & inverse STFT per channel
     double *ych = malloc(tot * sizeof(double));
     for (int c = 0; c < ch; c++) {
         memset(ych, 0, tot * sizeof(double));
@@ -297,14 +344,14 @@ static void process_buffer(const float *in, float *out, size_t nframes, const Pa
 
     free(ych);
     free(Gbsm); free(Gb); free(Ehat); free(w_hub); free(w_hub_raw);
-    free(Ebb_floor); free(Ebb_db); free(Ebb); free(E); free(Eraw); free(P);
+    free(Ebb_floor); free(d20); free(Ebb_10ms); free(Ebb); free(E); free(Eraw); free(P);
     for (int c = 0; c < ch; c++) { free(Xch[c]); free(xch[c]); }
     free(Xch); free(xch);
 }
 
 static void print_usage(FILE *out) {
     fprintf(out,
-        "Usage: hubsilencer_core [CHANNELS [SAMPLERATE [FMIN [ALPHA [FLOOR_MID [FLOOR_HI [PCT [BB_THRESH [BB_BOOST [RESID [REMOVED_PCM_PATH]]]]]]]]]]]\n"
+        "Usage: hubsilencer_core [CH [SR [FMIN [ALPHA [FL_LO [FL_MID [FL_HI [PCT [WIN_SEC [BB_THR [R_LO [R_HI [RESID [REM_PATH]]]]]]]]]]]]]]\n"
         "\n"
         "Low-level DSP engine for HubSilencer. Reads interleaved 32-bit float PCM\n"
         "(f32le) from stdin and writes processed f32le PCM to stdout.\n"
@@ -313,17 +360,20 @@ static void print_usage(FILE *out) {
         "  hubsilencer --help\n"
         "\n"
         "Positional arguments (with 'crisp' defaults):\n"
-        "  CHANNELS          Number of interleaved channels, 1..8 (default: 2)\n"
-        "  SAMPLERATE        Sample rate in Hz (default: 48000)\n"
-        "  FMIN              Crossover frequency in Hz (default: 1550)\n"
-        "  ALPHA             Per-band transient ratio threshold (default: 1.75)\n"
-        "  FLOOR_MID         Mid-high suppression floor in dB (default: -15)\n"
-        "  FLOOR_HI          High-frequency suppression floor in dB (default: -20)\n"
-        "  PCT               Sliding stationary-floor percentile 0..1 (default: 0.48)\n"
-        "  BB_THRESH         Broadband transient ratio threshold (default: 1.65)\n"
-        "  BB_BOOST          Broadband transient opener weight 0..1 (default: 0.75)\n"
-        "  RESID             0 = cleaned audio on stdout (default), 1 = removed hub audio on stdout\n"
-        "  REMOVED_PCM_PATH  Optional path to also write removed f32le PCM in the same pass (when RESID=0)\n");
+        "  CH        Number of interleaved channels, 1..8 (default: 2)\n"
+        "  SR        Sample rate in Hz (default: 48000)\n"
+        "  FMIN      Crossover frequency in Hz (default: 1100)\n"
+        "  ALPHA     Per-band transient ratio threshold (default: 2.20)\n"
+        "  FL_LO     Lower-band (1.1-2.4 kHz) suppression floor in dB (default: -10)\n"
+        "  FL_MID    Mid-high (2.4-5.5 kHz) suppression floor in dB (default: -18)\n"
+        "  FL_HI     High-frequency (>5.5 kHz) suppression floor in dB (default: -25)\n"
+        "  PCT       Sliding stationary-floor percentile 0..1 (default: 0.50)\n"
+        "  WIN_SEC   Centered stationary-floor window in seconds (default: 0.22)\n"
+        "  BB_THR    Broadband transient ratio threshold (default: 1.70)\n"
+        "  R_LO      20ms roughness (dB) below which full hub cut applies (default: 1.40)\n"
+        "  R_HI      20ms roughness (dB) above which pedaling release applies (default: 2.15)\n"
+        "  RESID     0 = cleaned audio on stdout (default), 1 = removed hub audio on stdout\n"
+        "  REM_PATH  Optional path to also write removed f32le PCM in the same pass (when RESID=0)\n");
 }
 
 int main(int argc, char **argv) {
@@ -341,15 +391,18 @@ int main(int argc, char **argv) {
     Params p;
     p.ch         = argc > 1  ? atoi(argv[1]) : 2;
     p.sr         = argc > 2  ? atoi(argv[2]) : 48000;
-    p.fmin       = argc > 3  ? atof(argv[3]) : 1550.0;
-    p.alpha      = argc > 4  ? atof(argv[4]) : 1.75;
-    p.floor_mid  = argc > 5  ? atof(argv[5]) : -15.0;
-    p.floor_hi   = argc > 6  ? atof(argv[6]) : -20.0;
-    p.pct        = argc > 7  ? atof(argv[7]) : 0.48;
-    p.bb_thresh  = argc > 8  ? atof(argv[8]) : 1.65;
-    p.bb_boost   = argc > 9  ? atof(argv[9]) : 0.75;
-    p.resid_mode = argc > 10 ? atoi(argv[10]) : 0;
-    const char *removed_path = (argc > 11 && argv[11][0] != '\0') ? argv[11] : NULL;
+    p.fmin       = argc > 3  ? atof(argv[3]) : 1100.0;
+    p.alpha      = argc > 4  ? atof(argv[4]) : 2.20;
+    p.floor_lo   = argc > 5  ? atof(argv[5]) : -10.0;
+    p.floor_mid  = argc > 6  ? atof(argv[6]) : -18.0;
+    p.floor_hi   = argc > 7  ? atof(argv[7]) : -25.0;
+    p.pct        = argc > 8  ? atof(argv[8]) : 0.50;
+    p.win_sec    = argc > 9  ? atof(argv[9]) : 0.22;
+    p.bb_thresh  = argc > 10 ? atof(argv[10]) : 1.70;
+    p.rough_lo   = argc > 11 ? atof(argv[11]) : 1.40;
+    p.rough_hi   = argc > 12 ? atof(argv[12]) : 2.15;
+    p.resid_mode = argc > 13 ? atoi(argv[13]) : 0;
+    const char *removed_path = (argc > 14 && argv[14][0] != '\0') ? argv[14] : NULL;
 
     if (p.ch < 1 || p.ch > 8) {
         fprintf(stderr, "hubsilencer_core: unsupported channels %d\n", p.ch);

@@ -41,6 +41,11 @@ Background, empirical measurements, failed approaches, and design details from d
    - Successfully removed the hub buzz and preserved transients, **but introduced classic FFT "musical noise"**: a watery, underwater burbling/chirping sound present only while coasting.
    - **Root cause:** in broadband stationary noise (hub buzz), individual 47 Hz FFT bins follow a high-variance exponential/chi-squared distribution frame-to-frame. Random bins intermittently spike above threshold for 10–20 ms, snapping open isolated narrowband sine blips across 1.6–14 kHz.
    - **Smoking-gun test:** running v4 on the quiet garage hub clips (or high-passing the cleaned trail clip `>1.6 kHz` boosted `+10 dB`) made the watery burbling unmistakable.
+6. **16-band v5 with `0.60 s` window and `0.60 s` IQR (`p85 − p15`) pedaling gate:**
+   - Eliminated almost all trail burbling, **but testing on `samples/garage-test.mp4` (variable speeds, starts/stops, and backpedaling) exposed three failure modes**:
+     1. **Backpedaling & start/stop bursts barely cut (`p90` cut only `-4` to `-7 dB`):** a `0.60 s` sliding window is longer than a short burst or half-crank swell, so `p85 − p15` blew up to `7.5–47 dB` across silence↔buzz step edges and crank swells — fooling `w_hub` into thinking the rider was pedaling and turning suppression off.
+     2. **Subtle residual burbling during steady garage spins (`iqr160` jumped `1.41 → 3.33 dB`):** 16 ~1/3.5-octave bands were still narrow enough in 1.5–3 kHz that sweeping comb harmonics or variance fluttered individual bands above `alpha = 1.75` even when total broadband energy was flat.
+     3. **Residual buzz level:** `-15 / -20 dB` above `1.55 kHz` still left audible remnant buzz in `1.1–14 kHz` on loud close-mic spins.
 
 ---
 
@@ -51,50 +56,55 @@ Above ~1.5 kHz, hub buzz and tire/dirt sounds share the same frequency range, bu
 - **Hub buzz is stationary** over hundreds of milliseconds, filling the quiet gaps between gravel hits. On our test clips, the 10 ms RMS dynamic spread (`p85 − p15` in `2.5–12 kHz`) collapses to **~2.0–4.5 dB** while coasting.
 - **Tire/dirt/gravel sounds are short, broadband transients** (10–30 ms crunches spanning multiple octaves). While pedaling (hub silent), the `2.5–12 kHz` spread opens up to **~6.0–9.0 dB**.
 
-### DSP pipeline
+### DSP pipeline (v6)
 1. **Short-window STFT (`N = 1024`, `HOP = 256`):**
    - At 48 kHz: `21.3 ms` window, `5.3 ms` hop (75% overlap), Hann analysis & synthesis windows (`sum(win^2) = 1.5`, exact unity overlap-add reconstruction).
    - Short enough that 10–20 ms gravel crunches pop cleanly above the stationary floor instead of being diluted across a long window.
    - Internally zero-pads by `N` samples at chunk boundaries for **exact 0-sample latency** (verified via cross-correlation lag = `0` samples).
 2. **Linked-stereo power:**
    - Computes combined power `P[f,k] = mean_c(|X_c[f,k]|^2)` across all channels and applies one shared real gain mask to every channel, preserving stereo imaging and inter-channel phase.
-3. **16 overlapping log-spaced (~1/3-octave) raised-cosine bands (`0.75 * fmin` to `0.45 * sr`):**
-   - Replaces narrow 47 Hz bin gating with wide perceptual band gating.
-   - Averaging power across wide bands dramatically reduces statistical noise variance, and reconstructing per-bin gain by smooth band interpolation makes **narrowband musical noise mathematically impossible**.
-   - Also ~4× faster than per-bin sliding percentiles (`~7.5 s` for a 3m38s 1.2 GB 2.7K60 MP4).
-4. **Per-band stationary floor (`Ehat[f,b]`):**
-   - Light 3-frame temporal smoothing `[0.15, 0.70, 0.15]` on band power, then a `0.60 s` sliding window percentile (`pct = 0.48` for `crisp`).
-5. **Broadband transient opener (`2.2–11 kHz`):**
-   - Measures total `2.2–11 kHz` frame energy relative to its `0.60 s` sliding median (`bb_thresh = 1.65`, `bb_boost = 0.75`).
-   - Real dirt/gravel crunches spike across many octaves simultaneously and snap the high end open toward `0 dB`, while single-band fluctuations stay down.
-6. **Dynamic-spread pedaling release (`w_hub`):**
-   - Computes `spread = p85 − p15` of `2.2–11 kHz` frame energy (in dB) over the `0.60 s` window, smoothed over `0.18 s`.
-   - `spread <= 5.0 dB` (coasting/buzzing) → `w_hub = 1.0` (full floor depth).
-   - `spread >= 7.5 dB` (pedaling/dynamic trail) → `w_hub = 0.10` (suppression backs off smoothly so pedaling trail air stays open and bright).
-7. **Frequency-shaped floor & crossover:**
-   - Below `fmin - 250 Hz` (`1300 Hz` for `crisp`): gain is strictly `1.0` (`0.0 dB` change).
-   - Smooth linear crossover ramp over `fmin ± 250 Hz`.
-   - Floor depth ramps smoothly from `floor_mid` (`-15 dB`) below `2.4 kHz` to `floor_hi` (`-20 dB`) above `5.4 kHz`, matching where hub energy vs. dirt body lives.
+3. **10 overlapping log-spaced (~1/2-octave) raised-cosine bands (`0.75 * fmin` to `0.45 * sr`):**
+   - Replaces narrow FFT-bin gating with wide ~1/2-octave perceptual bands.
+   - Averaging power across wide bands collapses statistical variance, and reconstructing per-bin gain by smooth band interpolation prevents narrowband musical noise.
+4. **Short centered stationary floor (`win_sec = 0.22 s`, `pct = 0.50`):**
+   - Light 3-frame temporal smoothing `[0.20, 0.60, 0.20]` on band power, then a `0.22 s` centered sliding median.
+   - Still much longer than `10–40 ms` gravel crunches (so dirt impacts pop cleanly above the floor), yet short enough to lock instantly onto abrupt start/stop coasting edges and track backpedaling swells without attack leakage.
+5. **Broadband-gated transient opening (`2.2–11 kHz`):**
+   - Measures total `2.2–11 kHz` frame energy relative to its `0.22 s` sliding median (`bb_thresh = 1.70`).
+   - Individual band openings (`post > alpha`) are weighted down (`0.20 + 0.80 * bb_act`) when total broadband HF energy is flat, eliminating steady-spin comb-sweep flutter while letting real broadband dirt crunches (and strong narrowband impacts `> 2.2 * alpha`) open cleanly toward `0 dB`.
+6. **Local 20 ms envelope roughness pedaling release (`w_hub`):**
+   - Instead of `0.60 s` `p85 − p15` (which blew up on start/stop step edges and backpedal swells), computes `d20[f] = |Ebb_10ms[f] − Ebb_10ms[f − 4]|` (21 ms lag) and takes its median over a `0.28 s` window (smoothed `0.12 s`).
+   - Empirical `d20` values cleanly separate every hub mode from pedaling:
+     - Garage steady spin: `0.67 dB`
+     - Garage backpedaling: `0.82 dB`
+     - Garage start/stop bursts: `0.86 dB`
+     - Trail coasting (`GX013294` & `GX013282`): `1.22–1.35 dB`
+     - Trail pedaling (hub silent): **`2.04 dB`**
+   - Maps `d20 <= 1.40 dB` → `w_hub = 1.0` (full hub cut), smoothly tapering to `w_hub = 0.08` at `d20 >= 2.15 dB` (pedaling release).
+7. **3-tier frequency-shaped floor & crossover (`fmin = 1100 Hz` for `crisp`):**
+   - Below `fmin - 250 Hz` (`850 Hz`): gain is strictly `1.0` (`0.0 dB` change), preserving wind rumble and voice fundamentals.
+   - Smooth crossover ramp over `fmin ± 250 Hz`.
+   - Floor ramps smoothly from `floor_lo` (`-10 dB` at `1.1–2.4 kHz`) → `floor_mid` (`-18 dB` at `2.4 kHz`) → `floor_hi` (`-25 dB` above `5.5 kHz`).
 8. **Gain smoothing:**
-   - `1-2-1` smoothing across adjacent bands + fast-attack (`0.85`) / smooth-release (`0.25`) recursive temporal smoothing to keep gravel attacks crisp without pumping.
+   - `1-2-1` smoothing across adjacent bands + fast-attack (`0.85`) / smooth-release (`0.25`) recursive temporal smoothing.
 9. **Bounded RAM streaming & zero-cost dual output:**
    - Processes audio in `20 s` core chunks with `1 s` left/right overlap-save context (bounded memory for arbitrarily long rides, verified click-free across chunk boundaries).
    - Because `IFFT(X * 1) == in` identically, dual-output mode (`-r` / `--removed-out`) writes `removed = in - out` during the same pass with zero extra FFTs. Verified to match `IFFT(X * (1 - g))` and satisfy `silenced + removed == original` to within `1 LSB` (16-bit PCM).
 
 ---
 
-## 4. Measured Performance (`crisp` preset on 85–91 s GoPro clip)
+## 4. Measured Performance (`crisp` preset, v5 vs. v6 in `2.2–11 kHz`)
 
-| Band (Hz) | Coast floor (`p15`) | Coast peaks (`p90`) | Pedal floor (`p15`) | Pedal peaks (`p90`) |
-|---|---:|---:|---:|---:|
-| `300–1100` | `0.0 dB` | `0.0 dB` | `0.0 dB` | `0.0 dB` |
-| `1400–3000` | `-7.5 dB` | `-1.8 dB` | `-2.3 dB` | `-1.8 dB` |
-| `3000–6000` | `-16.2 dB` | `-4.9 dB` | `-4.6 dB` | `-0.3 dB` |
-| `6000–10000` | `-20.9 dB` | `-8.3 dB` | `-6.1 dB` | `-1.0 dB` |
-| `10000–14000` | `-28.0 dB` | `-11.6 dB` | `-10.6 dB` | `-1.0 dB` |
+| Test clip | v5 median cut | v5 `p90` cut | v5 `iqr160` | **v6 median cut** | **v6 `p90` cut** | **v6 `iqr160`** (orig) |
+|---|---:|---:|---:|---:|---:|---:|
+| Garage steady spin (`14–22 s`) | `-18.4 dB` | `-15.9 dB` | `3.33` | **`-23.1 dB`** | **`-22.9 dB`** | **`1.70`** (`1.41`) |
+| Garage start/stop (`66–76 s`) | `-16.0 dB` | `-4.1 dB` | `5.04` | **`-22.1 dB`** | **`-20.5 dB`** | **`2.30`** (`2.26`) |
+| Garage backpedal (`88–98 s`) | `-14.2 dB` | `-7.3 dB` | `5.00` | **`-22.7 dB`** | **`-22.4 dB`** | **`2.40`** (`2.18`) |
+| Trail 1 coast (`85–88 s`) | `-11.6 dB` | `-4.6 dB` | `9.00` | **`-15.7 dB`** | **`-4.9 dB`** | **`7.08`** (`3.01`) |
+| Trail 1 pedal (`88.4–90.8 s`) | `-4.3 dB` | `-0.9 dB` | `8.87` | **`-4.8 dB`** | **`-2.0 dB`** | **`8.06`** (`5.08`) |
 
-- **Speech:** spot-checked on riders talking at the end of the ride (`208–215 s`); voice fundamentals sit below `1.55 kHz` and sibilants are short transients, so speech passes through naturally.
-- **Speed:** `~7.5 s` wall time for a 3m38s `1.2 GB` 2.7K60 GoPro MP4 (including lossless `-c:v copy` remux).
+- **Speech & second ride (`GX013282`):** verified by ear on `GX013294` speech (`208–215 s`), `GX013282` descents (`30–45 s`, `100–115 s` + rider exclamation), and `+10 dB` high-passed `>1.6 kHz` burble checks — zero watery burbling and natural voices/gravel.
+- **Speed:** `~7.5 s` wall time for a 3m38s `1.2 GB` 2.7K60 GoPro MP4 (`<5 s` for dual-output `108 s` `garage-test.mp4`).
 
 ---
 
