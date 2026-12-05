@@ -1,6 +1,13 @@
 # HubSilencer
 
-Removes continuous bicycle freehub buzz from mountain bike / cycling action-camera videos (e.g. GoPro) while keeping tire/dirt crunches, low-end trail feel, and speech natural.
+Process bike videos (e.g. GoPro) to remove freehub buzz, leaving just the natural sounds like tires, dirt, wind and speech.
+
+## Demo videos
+
+- [Trail ride](https://www.youtube.com/watch?v=qTaibk1Csew), with original audio, cleaned audio, and the removed audio.
+- [Hub noise only](https://www.youtube.com/watch?v=XDLNPfkvTWY), spinning the wheel in a workstand.
+
+Both are on an Ibis Ripmo V2 with I9 Hydra hubs, which is what I've tested.
 
 ## How it works
 
